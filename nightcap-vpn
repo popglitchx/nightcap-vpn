@@ -2,9 +2,9 @@
 set -euo pipefail
 
 RUN_DIR="/run/nightcap-vpn"
-TMP_CONF="${RUN_DIR}/wg.conf"
+WG_IFACE="ncvpn"
+TMP_CONF="${RUN_DIR}/${WG_IFACE}.conf"
 ADDR_FILE="${RUN_DIR}/address"
-WG_IFACE="wg"
 VPN_TABLE="4242"
 RULE_PREF="4242"
 SCRIPT_PATH="$(readlink -f -- "${BASH_SOURCE[0]}")"
@@ -15,6 +15,8 @@ SHIM_LIB="${DATA_DIR}/libnightcap-vpn.so"
 
 CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/nightcap-vpn"
 CONFIG_FILE="${CONFIG_DIR}/config"
+LOG_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/nightcap-vpn"
+LOG_FILE="${LOG_DIR}/last-run.log"
 ENV_WG_CONF="${WG_CONF:-}"
 ENV_NIGHTCAP_APP="${NIGHTCAP_APP:-}"
 WG_CONF=""
@@ -67,10 +69,22 @@ cleanup_temp() {
 }
 trap cleanup_temp EXIT
 
+say() {
+    printf '%s\n' "$*"
+    if [ -n "${LOG_FILE:-}" ]; then
+        mkdir -p "$LOG_DIR" 2>/dev/null || true
+        printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >> "$LOG_FILE" 2>/dev/null || true
+    fi
+}
+
 notify_error() {
     local message="$*"
     printf 'nightcap-vpn: %s\n' "$message" >&2
-    if [ ! -t 2 ] && [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] && command -v zenity >/dev/null 2>&1; then
+    if [ -n "${LOG_FILE:-}" ]; then
+        mkdir -p "$LOG_DIR" 2>/dev/null || true
+        printf '%s nightcap-vpn: %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$message" >> "$LOG_FILE" 2>/dev/null || true
+    fi
+    if [ "${NO_GUI:-0}" != "1" ] && [ ! -t 2 ] && [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] && command -v zenity >/dev/null 2>&1; then
         zenity --error --title="Nightcap VPN" --text="$message" >/dev/null 2>&1 || true
     fi
 }
@@ -91,22 +105,51 @@ check_deps() {
     done
 }
 
+desktop_value() {
+    local key="$1"
+    local file="$2"
+    awk -v key="$key" '
+        index($0, key "=") == 1 {
+            sub("^" key "=", "")
+            print
+            exit
+        }
+    ' "$file"
+}
+
+valid_nightcap_path() {
+    local candidate="$1"
+    [ -n "$candidate" ] || return 1
+    [ "$candidate" != "$SCRIPT_PATH" ] || return 1
+    [ "$(basename -- "$candidate")" != "nightcap-vpn" ] || return 1
+    [ -x "$candidate" ]
+}
+
 detect_nightcap() {
-    local candidate desktop
+    local candidate desktop desktop_dir
 
     if [ -n "${NIGHTCAP_APP:-}" ]; then
         printf '%s\n' "$NIGHTCAP_APP"
         return 0
     fi
 
-    desktop="${XDG_DATA_HOME:-$HOME/.local/share}/applications/io.github.CoderDayton.nightcap.appimage.desktop"
-    if [ -r "$desktop" ]; then
-        candidate="$(awk '/^TryExec=/{sub(/^TryExec=/,""); print; exit}' "$desktop")"
-        if [ -n "$candidate" ] && [ -x "$candidate" ]; then
+    desktop_dir="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
+    for desktop in \
+        "${desktop_dir}/io.github.CoderDayton.nightcap.desktop" \
+        "${desktop_dir}/io.github.CoderDayton.nightcap.appimage.desktop" \
+        "${desktop_dir}/nightcap.desktop"; do
+        [ -r "$desktop" ] || continue
+        candidate="$(desktop_value "X-Nightcap-VPN-App" "$desktop")"
+        if valid_nightcap_path "$candidate"; then
             printf '%s\n' "$candidate"
             return 0
         fi
-    fi
+        candidate="$(desktop_value "TryExec" "$desktop")"
+        if valid_nightcap_path "$candidate"; then
+            printf '%s\n' "$candidate"
+            return 0
+        fi
+    done
 
     for candidate in \
         "$HOME/AppImages/nightcap.appImage" \
@@ -222,16 +265,26 @@ remove_rules_for_ip() {
     done
 }
 
+vpn_addr_from_iface() {
+    "${SUDO[@]}" ip -4 -o addr show dev "$WG_IFACE" 2>/dev/null \
+        | awk '{ split($4, a, "/"); print a[1]; exit }'
+}
+
 wg_up() {
-    local addr endpoint tries hs
+    local addr_line addr endpoint tries hs
 
     if vpn_interface_exists; then
-        echo "VPN interface '$WG_IFACE' is already up."
+        addr="$(vpn_addr_from_iface)"
+        [ -n "$addr" ] || die "VPN interface '$WG_IFACE' exists but has no IPv4 address. Run stop first."
+        if ! "${SUDO[@]}" test -r "$ADDR_FILE"; then
+            printf '%s\n' "$addr" | "${SUDO[@]}" tee "$ADDR_FILE" >/dev/null
+        fi
         STARTED_NS=0
+        say "VPN interface '$WG_IFACE' is already up on $addr."
         return 0
     fi
 
-    addr="$(awk -F= '
+    addr_line="$(awk -F= '
         /^[[:space:]]*Address[[:space:]]*=/ {
             v = $2
             sub(/#.*/, "", v)
@@ -251,10 +304,12 @@ wg_up() {
         }
     ' "$WG_CONF")"
 
-    [ -n "$addr" ] || die "no Address line found in $WG_CONF"
+    [ -n "$addr_line" ] || die "no Address line found in $WG_CONF"
     [ -n "$endpoint" ] || die "no Endpoint line found in $WG_CONF"
+    addr="${addr_line%%/*}"
     case "$addr" in
-        *:*) die "first Address is not IPv4: $addr" ;;
+        *:*) die "first Address is not IPv4: $addr_line" ;;
+        *[!0-9.]*|"") die "invalid IPv4 Address: $addr_line" ;;
     esac
 
     "${SUDO[@]}" install -d -m 700 -o root -g root "$RUN_DIR"
@@ -269,7 +324,7 @@ wg_up() {
         /^[[:space:]]*\[Peer\][[:space:]]*$/ { print; next }
         /^[[:space:]]*(Address|PrivateKey|ListenPort|MTU|PublicKey|PresharedKey|Endpoint|PersistentKeepalive|AllowedIPs)[[:space:]]*=/ { print; next }
     ' "$WG_CONF" \
-        | sed -E "s|^[[:space:]]*Address[[:space:]]*=.*|Address = ${addr}|; s|^[[:space:]]*AllowedIPs[[:space:]]*=.*|AllowedIPs = 0.0.0.0/0|" \
+        | sed -E "s|^[[:space:]]*Address[[:space:]]*=.*|Address = ${addr}/32|; s|^[[:space:]]*AllowedIPs[[:space:]]*=.*|AllowedIPs = 0.0.0.0/0|" \
         | "${SUDO[@]}" tee "$TMP_CONF" >/dev/null
     "${SUDO[@]}" chmod 600 "$TMP_CONF"
     printf '%s\n' "$addr" | "${SUDO[@]}" tee "$ADDR_FILE" >/dev/null
@@ -302,14 +357,17 @@ wg_up() {
         fi
     fi
 
-    echo "VPN interface '$WG_IFACE' is up on $addr."
+    say "VPN interface '$WG_IFACE' is up on $addr."
 }
 
 wg_down() {
     local addr=""
 
-    if "${SUDO[@]}" test -r "$ADDR_FILE"; then
-        addr="$("${SUDO[@]}" cat "$ADDR_FILE" 2>/dev/null || true)"
+    if vpn_interface_exists; then
+        if "${SUDO[@]}" test -r "$ADDR_FILE"; then
+            addr="$("${SUDO[@]}" cat "$ADDR_FILE" 2>/dev/null || true)"
+        fi
+        [ -n "$addr" ] || addr="$(vpn_addr_from_iface)"
     fi
     remove_rules_for_ip "$addr"
     "${SUDO[@]}" ip route del default dev "$WG_IFACE" table "$VPN_TABLE" 2>/dev/null || true
@@ -318,28 +376,29 @@ wg_down() {
     fi
     "${SUDO[@]}" rm -rf "$RUN_DIR"
     STARTED_NS=0
-    echo "VPN interface '$WG_IFACE' is down."
+    say "VPN interface '$WG_IFACE' is down."
 }
 
 status() {
     local addr=""
 
     if ! vpn_interface_exists; then
-        echo "VPN interface '$WG_IFACE': down"
+        say "VPN interface '$WG_IFACE': down"
         return 0
     fi
 
-    echo "VPN interface '$WG_IFACE': up"
+    say "VPN interface '$WG_IFACE': up"
     "${SUDO[@]}" wg show "$WG_IFACE"
     if "${SUDO[@]}" test -r "$ADDR_FILE"; then
         addr="$("${SUDO[@]}" cat "$ADDR_FILE" 2>/dev/null || true)"
     fi
+    [ -n "$addr" ] || addr="$(vpn_addr_from_iface)"
     if [ -n "$addr" ] && command -v curl >/dev/null 2>&1; then
         printf 'VPN IP: '
-        curl -4 --interface "$addr" -fsS --max-time 15 https://ifconfig.me || echo "unavailable"
+        curl -4 --interface "$addr" -fsS --max-time 15 https://api.ipify.org/ || echo "unavailable"
         echo
         printf 'Normal IP: '
-        curl -4 -fsS --max-time 15 https://ifconfig.me || echo "unavailable"
+        curl -4 -fsS --max-time 15 https://api.ipify.org/ || echo "unavailable"
         echo
     fi
 }
@@ -355,7 +414,11 @@ root_mode() {
     local wg_conf="$2"
     local app="$3"
     local shim_lib="$4"
-    shift 4
+    local log_file="$5"
+    shift 5
+
+    LOG_FILE="$log_file"
+    NO_GUI=1
 
     [ "$(id -u)" -eq 0 ] || die "internal mode"
     local user="${SUDO_USER:-}"
@@ -402,7 +465,7 @@ root_mode() {
     bind_ip="$(cat "$ADDR_FILE")"
     env_args+=("LD_PRELOAD=$SHIM_LIB" "NIGHTCAP_VPN_BIND_IP=$bind_ip")
 
-    echo "Launching Nightcap through Proton VPN..."
+    say "Launching Nightcap through Proton VPN..."
     local rc=0
     runuser -u "$user" -- env -i "${env_args[@]}" "$NIGHTCAP_APP" "$@" || rc=$?
     return "$rc"
@@ -415,13 +478,29 @@ run_nightcap() {
     [ -r "$SHIM_LIB" ] || die "VPN shim library is missing. Run install again."
     sudo_ready
 
+    mkdir -p "$LOG_DIR"
+    : > "$LOG_FILE"
+    chmod 600 "$LOG_FILE" 2>/dev/null || true
+
     ENV_FILE="$(mktemp "${TMPDIR:-/tmp}/nightcap-vpn-env.XXXXXX")"
     chmod 600 "$ENV_FILE"
     export SDL_VIDEODRIVER="${SDL_VIDEODRIVER:-wayland,x11}"
     env -0 > "$ENV_FILE"
 
-    echo "Starting Nightcap with Proton VPN..."
-    "${SUDO[@]}" "$SCRIPT_PATH" __root "$ENV_FILE" "$WG_CONF" "$NIGHTCAP_APP" "$SHIM_LIB" "$@"
+    say "Starting Nightcap with Proton VPN..."
+    local rc=0
+    "${SUDO[@]}" "$SCRIPT_PATH" __root "$ENV_FILE" "$WG_CONF" "$NIGHTCAP_APP" "$SHIM_LIB" "$LOG_FILE" "$@" || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        local err
+        err="$(grep -E 'nightcap-vpn: ' "$LOG_FILE" 2>/dev/null | tail -n 1 | sed -E 's/^[0-9-]+ [0-9:]+ nightcap-vpn: //' || true)"
+        if [ -z "$err" ] && ! grep -q 'Launching Nightcap' "$LOG_FILE" 2>/dev/null; then
+            err="Nightcap VPN failed to start (exit $rc)."
+        fi
+        if [ -n "$err" ]; then
+            notify_error "$err"
+        fi
+    fi
+    return "$rc"
 }
 
 write_desktop_entry() {
@@ -429,27 +508,17 @@ write_desktop_entry() {
     local wrapper="$2"
     local app="$3"
     local icon="io.github.CoderDayton.nightcap"
-    local tmp
+    local tmp legacy
 
     if [ -r "$HOME/.local/share/mocktail/appimage-icon.svg" ]; then
         icon="$HOME/.local/share/mocktail/appimage-icon.svg"
+    elif [ -r "$desktop" ]; then
+        legacy="$(desktop_value "Icon" "$desktop")"
+        [ -z "$legacy" ] || icon="$legacy"
     fi
 
     tmp="$(mktemp "$(dirname "$desktop")/.nightcap-vpn-desktop.XXXXXX")"
-    if [ -r "$desktop" ]; then
-        awk -v wrapper="$wrapper" '
-            BEGIN { action = 0; main_exec_done = 0 }
-            /^\[Desktop Action / { action = 1 }
-            /^TryExec=/ && !action { print "TryExec=" wrapper; next }
-            /^Exec=/ && !action && !main_exec_done {
-                print "Exec=\"" wrapper "\" %u"
-                main_exec_done = 1
-                next
-            }
-            { print }
-        ' "$desktop" > "$tmp"
-    else
-        cat > "$tmp" <<EOF
+    cat > "$tmp" <<EOF
 [Desktop Entry]
 Type=Application
 Name=Nightcap
@@ -463,26 +532,45 @@ Categories=Game;
 Terminal=false
 MimeType=x-scheme-handler/roblox;x-scheme-handler/roblox-player;
 X-Nightcap-AppImage=true
+X-Nightcap-VPN-App=$app
 Actions=settings;show-location;
 
 [Desktop Action settings]
 Name=Settings
-Exec="$app" --settings
+Exec="$wrapper" --settings
 
 [Desktop Action show-location]
 Name=Show Server Location
-Exec="$app" --show-location
+Exec="$wrapper" --show-location
 EOF
-    fi
     mv "$tmp" "$desktop"
     chmod 644 "$desktop"
+}
+
+cleanup_legacy_desktop_entries() {
+    local desktop_dir="$1"
+    local keep="$2"
+    local legacy
+
+    for legacy in \
+        "${desktop_dir}/io.github.CoderDayton.nightcap.appimage.desktop" \
+        "${desktop_dir}/nightcap.desktop"; do
+        [ "$legacy" != "$keep" ] || continue
+        [ -e "$legacy" ] || continue
+        if grep -qiE '^(Name=.*Nightcap|TryExec=.*(nightcap|mocktail)|Exec=.*(nightcap|mocktail)|X-Nightcap-AppImage=true|X-Mocktail-Managed=true)' "$legacy" 2>/dev/null; then
+            rm -f -- "$legacy"
+        fi
+    done
+    if command -v update-desktop-database >/dev/null 2>&1; then
+        update-desktop-database "$desktop_dir" >/dev/null 2>&1 || true
+    fi
 }
 
 install_self() {
     local bin_dir="${NIGHTCAP_VPN_BIN_DIR:-$HOME/.local/bin}"
     local bin_path="${bin_dir}/nightcap-vpn"
     local desktop_dir="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
-    local desktop="${desktop_dir}/io.github.CoderDayton.nightcap.appimage.desktop"
+    local desktop="${desktop_dir}/io.github.CoderDayton.nightcap.desktop"
     local cmd cc_cmd shim_src_in tmp_lib
 
     if [ $# -gt 0 ]; then
@@ -536,6 +624,7 @@ install_self() {
     printf 'WG_CONF=%q\nNIGHTCAP_APP=%q\nSHIM_LIB=%q\n' "$WG_CONF" "$NIGHTCAP_APP" "$SHIM_LIB" > "$CONFIG_FILE"
     chmod 600 "$CONFIG_FILE"
     write_desktop_entry "$desktop" "$bin_path" "$NIGHTCAP_APP"
+    cleanup_legacy_desktop_entries "$desktop_dir" "$desktop"
 
     echo "Installed: $bin_path"
     echo "VPN shim: $SHIM_LIB"
@@ -556,7 +645,7 @@ install_self() {
 
 if [ "${1:-}" = "__root" ]; then
     shift
-    [ $# -ge 4 ] || die "invalid internal invocation"
+    [ $# -ge 5 ] || die "invalid internal invocation"
     root_mode "$@"
     exit $?
 fi

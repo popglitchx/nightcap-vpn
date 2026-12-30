@@ -93,6 +93,15 @@ int bind(int fd, const struct sockaddr *addr, socklen_t len) {
         addr->sa_family == AF_INET) {
         struct sockaddr_in copy;
         memcpy(&copy, addr, sizeof(copy));
+        if (copy.sin_addr.s_addr == htonl(INADDR_ANY)) {
+            /* Rewrite client ephemeral binds, but leave listening servers
+             * bound to 0.0.0.0 so local and LAN access keeps working. */
+            if (copy.sin_port == 0) {
+                copy.sin_addr.s_addr = vpn_addr;
+                return real_bind(fd, (const struct sockaddr *)&copy, sizeof(copy));
+            }
+            return real_bind(fd, addr, len);
+        }
         if (copy.sin_addr.s_addr != htonl(INADDR_BROADCAST) &&
             !is_loopback(copy.sin_addr.s_addr)) {
             copy.sin_addr.s_addr = vpn_addr;

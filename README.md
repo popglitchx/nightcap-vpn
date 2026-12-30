@@ -64,7 +64,7 @@ The installer:
 - Copies the launcher to `~/.local/bin/nightcap-vpn`
 - Builds the preload library in `~/.local/share/nightcap-vpn/libnightcap-vpn.so`
 - Saves your local paths in `~/.config/nightcap-vpn/config` with mode 600
-- Points Nightcap's menu entry at the launcher
+- Replaces any old Nightcap menu entries with one `Nightcap` launcher that uses the VPN
 
 ## Use
 
@@ -114,6 +114,12 @@ If `wg-quick` fails, run the launcher from a terminal to see the error:
 
 ```bash
 ~/.local/bin/nightcap-vpn run
+```
+
+The launcher also writes its last run messages to:
+
+```bash
+~/.local/state/nightcap-vpn/last-run.log
 ```
 
 Do not paste your WireGuard `.conf` contents into an issue or chat. It contains your private key.
