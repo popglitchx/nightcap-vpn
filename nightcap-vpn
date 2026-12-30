@@ -333,6 +333,11 @@ wg_up() {
         die "WireGuard failed to start"
     fi
 
+    # The VPN route lives in a private table, so strict rp_filter on the
+    # tunnel interface drops reply packets. Use loose reverse-path filtering.
+    "${SUDO[@]}" sysctl -q -w net.ipv4.conf.all.rp_filter=2 >/dev/null 2>&1 || true
+    "${SUDO[@]}" sysctl -q -w "net.ipv4.conf.${WG_IFACE}.rp_filter=2" >/dev/null 2>&1 || true
+
     remove_rules_for_ip "$addr"
     "${SUDO[@]}" ip route replace default dev "$WG_IFACE" table "$VPN_TABLE"
     "${SUDO[@]}" ip rule add from "$addr" table "$VPN_TABLE" pref "$RULE_PREF"
@@ -352,8 +357,9 @@ wg_up() {
     fi
 
     if command -v curl >/dev/null 2>&1; then
-        if ! curl -4 --interface "$addr" -fsS --max-time 15 -o /dev/null https://api.ipify.org/; then
-            die "VPN tunnel is up but internet is unreachable through it."
+        local curl_err
+        if ! curl_err="$(curl -4 --interface "$addr" -fsS --max-time 15 -o /dev/null https://api.ipify.org/ 2>&1)"; then
+            die "VPN tunnel is up but internet is unreachable through it (${curl_err:-curl failed})."
         fi
     fi
 
@@ -437,7 +443,7 @@ root_mode() {
     local entry
     for entry in "${user_env[@]}"; do
         case "$entry" in
-            SUDO_*=*|LD_PRELOAD=*|NIGHTCAP_VPN_BIND_IP=*) continue ;;
+            SUDO_*=*|LD_PRELOAD=*|SHARUN_ALLOW_LD_PRELOAD=*|NIGHTCAP_VPN_BIND_IP=*) continue ;;
         esac
         env_args+=("$entry")
     done
@@ -463,7 +469,8 @@ root_mode() {
 
     local bind_ip
     bind_ip="$(cat "$ADDR_FILE")"
-    env_args+=("LD_PRELOAD=$SHIM_LIB" "NIGHTCAP_VPN_BIND_IP=$bind_ip")
+    # Nightcap's AppImage uses sharun, which strips LD_PRELOAD unless this flag is set.
+    env_args+=("SHARUN_ALLOW_LD_PRELOAD=1" "LD_PRELOAD=$SHIM_LIB" "NIGHTCAP_VPN_BIND_IP=$bind_ip")
 
     say "Launching Nightcap through Proton VPN..."
     local rc=0
@@ -625,6 +632,10 @@ install_self() {
     chmod 600 "$CONFIG_FILE"
     write_desktop_entry "$desktop" "$bin_path" "$NIGHTCAP_APP"
     cleanup_legacy_desktop_entries "$desktop_dir" "$desktop"
+    if command -v xdg-mime >/dev/null 2>&1; then
+        xdg-mime default "$(basename "$desktop")" \
+            x-scheme-handler/roblox x-scheme-handler/roblox-player >/dev/null 2>&1 || true
+    fi
 
     echo "Installed: $bin_path"
     echo "VPN shim: $SHIM_LIB"
