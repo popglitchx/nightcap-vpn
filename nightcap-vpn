@@ -640,8 +640,15 @@ install_self() {
     write_desktop_entry "$desktop" "$bin_path" "$NIGHTCAP_APP"
     cleanup_legacy_desktop_entries "$desktop_dir" "$desktop"
     if command -v xdg-mime >/dev/null 2>&1; then
-        xdg-mime default "$(basename "$desktop")" \
-            x-scheme-handler/roblox x-scheme-handler/roblox-player >/dev/null 2>&1 || true
+        # Only claim Roblox links when no handler is set yet. Overriding an
+        # existing handler (for example Sober) changes what other tools such
+        # as LinusWare treat as the default Roblox client.
+        for scheme in x-scheme-handler/roblox x-scheme-handler/roblox-player; do
+            current="$(xdg-mime query default "$scheme" 2>/dev/null || true)"
+            if [ -z "$current" ] || [ "$current" = "$(basename "$desktop")" ]; then
+                xdg-mime default "$(basename "$desktop")" "$scheme" >/dev/null 2>&1 || true
+            fi
+        done
     fi
 
     echo "Installed: $bin_path"

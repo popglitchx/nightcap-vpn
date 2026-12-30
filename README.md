@@ -65,6 +65,7 @@ The installer:
 - Builds the preload library in `~/.local/share/nightcap-vpn/libnightcap-vpn.so`
 - Saves your local paths in `~/.config/nightcap-vpn/config` with mode 600
 - Replaces any old Nightcap menu entries with one `Nightcap` launcher that uses the VPN
+- Keeps any existing Roblox link handler (for example Sober) instead of overriding it
 
 ## Use
 
