@@ -2,7 +2,7 @@
 
 Run only Nightcap through a Proton VPN WireGuard tunnel on Linux. The rest of the system stays on your normal connection.
 
-This is for the free Proton VPN plan, which does not include split tunneling. It uses a private network namespace and kernel WireGuard, so it also carries Nightcap's UDP game traffic. It does not use Nightcap's HTTP/SOCKS proxy fields.
+This is for the free Proton VPN plan, which does not include split tunneling. It uses kernel WireGuard with policy routing and a small preload library that binds Nightcap's network sockets to the VPN address, so Nightcap's TCP and UDP game traffic go through Proton. It does not use Nightcap's HTTP/SOCKS proxy fields.
 
 ## What is not in this repo
 
@@ -20,24 +20,25 @@ Get yours here:
 - Linux with a desktop session (Wayland or X11)
 - Nightcap AppImage installed and already able to launch
 - `wireguard-tools` (`wg-quick`), `iproute2` (`ip`), `util-linux` (`runuser`), `sudo`
+- `gcc` (or `clang`) to build the small preload library
 - `zenity` (or `kdialog`, `yad`, or `rofi`) for the password prompt when launching from the app menu
 
 Arch:
 
 ```bash
-sudo pacman -S wireguard-tools iproute2 util-linux sudo zenity
+sudo pacman -S wireguard-tools iproute2 util-linux sudo gcc zenity
 ```
 
 Debian or Ubuntu:
 
 ```bash
-sudo apt install wireguard-tools iproute2 util-linux sudo zenity
+sudo apt install wireguard-tools iproute2 util-linux sudo gcc zenity
 ```
 
 Fedora:
 
 ```bash
-sudo dnf install wireguard-tools iproute util-linux sudo zenity
+sudo dnf install wireguard-tools iproute util-linux sudo gcc zenity
 ```
 
 ## Install
@@ -61,6 +62,7 @@ curl -fsSL https://raw.githubusercontent.com/popglitchx/nightcap-vpn/main/instal
 The installer:
 
 - Copies the launcher to `~/.local/bin/nightcap-vpn`
+- Builds the preload library in `~/.local/share/nightcap-vpn/libnightcap-vpn.so`
 - Saves your local paths in `~/.config/nightcap-vpn/config` with mode 600
 - Points Nightcap's menu entry at the launcher
 
@@ -70,23 +72,25 @@ Close any Nightcap window that was already open, then launch Nightcap from your 
 
 The first launch asks for your sudo password with a graphical prompt. It then:
 
-1. Creates an isolated network namespace
-2. Starts WireGuard inside that namespace only
-3. Launches Nightcap inside it
-4. Removes the namespace and tunnel when Nightcap exits
+1. Starts WireGuard on a private interface
+2. Adds a policy route for the VPN address only
+3. Launches Nightcap with the preload library so its sockets bind to the VPN address
+4. Removes the interface, route, and rule when Nightcap exits
 
 Your browser and everything else stay on your normal connection.
 
 Keep the Proton VPN desktop app disconnected while using this launcher. Do not put any Proton IP in Nightcap's proxy fields.
 
+Name resolution uses your normal system resolver; Nightcap's game and web traffic use the VPN address.
+
 ## Commands
 
 ```bash
 nightcap-vpn run       # launch Nightcap through the VPN (default)
-nightcap-vpn start     # start the VPN namespace only
-nightcap-vpn stop      # stop the VPN namespace
-nightcap-vpn restart   # restart the VPN namespace
-nightcap-vpn status    # show namespace and IP status
+nightcap-vpn start     # start the VPN only
+nightcap-vpn stop      # stop the VPN
+nightcap-vpn restart   # restart the VPN
+nightcap-vpn status    # show VPN and IP status
 nightcap-vpn install   # reinstall or update the launcher and menu entry
 ```
 
@@ -100,7 +104,7 @@ Check status:
 ~/.local/bin/nightcap-vpn status
 ```
 
-Stop a leftover namespace:
+Stop a leftover VPN:
 
 ```bash
 ~/.local/bin/nightcap-vpn stop
@@ -116,4 +120,4 @@ Do not paste your WireGuard `.conf` contents into an issue or chat. It contains 
 
 ## How it works
 
-Nightcap's built-in proxy setting only covers HTTP traffic, not the game's UDP connection. A normal VPN app would tunnel the whole system. This launcher instead creates a separate network namespace, starts WireGuard only inside it, and runs Nightcap there. That gives Nightcap its own VPN route without changing the host route table or DNS.
+Nightcap's built-in proxy setting only covers HTTP traffic, not the game's UDP connection. A normal VPN app would tunnel the whole system. This launcher instead creates a WireGuard interface with `Table = off`, adds a default route for it in a private routing table, and adds one rule for traffic sourced from the VPN address. A small `LD_PRELOAD` library binds Nightcap's outbound IPv4 sockets to that VPN address before they connect or send. Only those sockets use the tunnel; the host route table and DNS stay untouched.

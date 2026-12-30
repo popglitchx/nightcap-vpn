@@ -1,11 +1,17 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-NS="ncvpn"
 RUN_DIR="/run/nightcap-vpn"
 TMP_CONF="${RUN_DIR}/wg.conf"
-DNS_DIR="/etc/netns/${NS}"
+ADDR_FILE="${RUN_DIR}/address"
+WG_IFACE="wg"
+VPN_TABLE="4242"
+RULE_PREF="4242"
 SCRIPT_PATH="$(readlink -f -- "${BASH_SOURCE[0]}")"
+
+DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/nightcap-vpn"
+SHIM_SRC="${DATA_DIR}/nightcap-vpn-shim.c"
+SHIM_LIB="${DATA_DIR}/libnightcap-vpn.so"
 
 CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/nightcap-vpn"
 CONFIG_FILE="${CONFIG_DIR}/config"
@@ -36,12 +42,12 @@ usage() {
     cat <<EOF
 Usage: $(basename "$0") [run|install|start|stop|restart|status]
 
-  run      Start the VPN namespace if needed, launch Nightcap, stop it on exit
+  run      Start the VPN if needed, launch Nightcap, stop it on exit
   install  Install this launcher and point Nightcap's menu entry at it
-  start    Start the VPN namespace only
-  stop     Stop the VPN namespace
-  restart  Stop, then start the VPN namespace
-  status   Show namespace, WireGuard, and IP status
+  start    Start the VPN only
+  stop     Stop the VPN
+  restart  Stop, then start the VPN
+  status   Show VPN and IP status
 
 Environment overrides:
   WG_CONF       Proton WireGuard .conf file
@@ -204,15 +210,23 @@ sudo_ready() {
     "${SUDO[@]}" -v || die "VPN authentication failed or was cancelled"
 }
 
-ns_exists() {
-    "${SUDO[@]}" ip netns list 2>/dev/null | awk -v ns="$NS" '$1 == ns { found = 1 } END { exit !found }'
+vpn_interface_exists() {
+    "${SUDO[@]}" ip link show "$WG_IFACE" >/dev/null 2>&1
+}
+
+remove_rules_for_ip() {
+    local ip="$1"
+    [ -n "$ip" ] || return 0
+    while "${SUDO[@]}" ip rule del from "$ip" table "$VPN_TABLE" pref "$RULE_PREF" 2>/dev/null; do
+        :
+    done
 }
 
 wg_up() {
-    local addr dns
+    local addr endpoint tries hs
 
-    if ns_exists; then
-        echo "VPN namespace '$NS' is already up."
+    if vpn_interface_exists; then
+        echo "VPN interface '$WG_IFACE' is already up."
         STARTED_NS=0
         return 0
     fi
@@ -227,72 +241,102 @@ wg_up() {
             exit
         }
     ' "$WG_CONF")"
-    dns="$(awk -F= '
-        /^[[:space:]]*DNS[[:space:]]*=/ {
+    endpoint="$(awk -F= '
+        /^[[:space:]]*Endpoint[[:space:]]*=/ {
             v = $2
             sub(/#.*/, "", v)
-            split(v, a, ",")
-            gsub(/[[:space:]]/, "", a[1])
-            print a[1]
+            gsub(/[[:space:]]/, "", v)
+            print v
             exit
         }
     ' "$WG_CONF")"
 
     [ -n "$addr" ] || die "no Address line found in $WG_CONF"
-    [ -n "$dns" ] || dns="1.1.1.1"
+    [ -n "$endpoint" ] || die "no Endpoint line found in $WG_CONF"
     case "$addr" in
         *:*) die "first Address is not IPv4: $addr" ;;
     esac
 
-    "${SUDO[@]}" ip netns add "$NS"
-    STARTED_NS=1
-    "${SUDO[@]}" mkdir -p "$DNS_DIR"
-    printf 'nameserver %s\n' "$dns" | "${SUDO[@]}" tee "$DNS_DIR/resolv.conf" >/dev/null
     "${SUDO[@]}" install -d -m 700 -o root -g root "$RUN_DIR"
+    STARTED_NS=1
 
     # Keep only normal WireGuard keys. In particular, never pass PreUp,
     # PostUp, PreDown, or PostDown from the user's file to wg-quick as root.
+    # Table = off leaves the host routing table alone; only the rule below
+    # sends sockets bound to the VPN address into WireGuard.
     awk '
-        /^[[:space:]]*\[(Interface|Peer)\][[:space:]]*$/ { print; next }
+        /^[[:space:]]*\[Interface\][[:space:]]*$/ { print; print "Table = off"; next }
+        /^[[:space:]]*\[Peer\][[:space:]]*$/ { print; next }
         /^[[:space:]]*(Address|PrivateKey|ListenPort|MTU|PublicKey|PresharedKey|Endpoint|PersistentKeepalive|AllowedIPs)[[:space:]]*=/ { print; next }
     ' "$WG_CONF" \
         | sed -E "s|^[[:space:]]*Address[[:space:]]*=.*|Address = ${addr}|; s|^[[:space:]]*AllowedIPs[[:space:]]*=.*|AllowedIPs = 0.0.0.0/0|" \
         | "${SUDO[@]}" tee "$TMP_CONF" >/dev/null
     "${SUDO[@]}" chmod 600 "$TMP_CONF"
+    printf '%s\n' "$addr" | "${SUDO[@]}" tee "$ADDR_FILE" >/dev/null
 
-    "${SUDO[@]}" ip netns exec "$NS" ip link set lo up
-
-    if ! "${SUDO[@]}" ip netns exec "$NS" wg-quick up "$TMP_CONF"; then
-        "${SUDO[@]}" ip netns del "$NS" 2>/dev/null || true
-        "${SUDO[@]}" rm -rf "$DNS_DIR" "$RUN_DIR"
-        STARTED_NS=0
+    if ! "${SUDO[@]}" wg-quick up "$TMP_CONF"; then
         die "WireGuard failed to start"
     fi
 
-    echo "VPN namespace '$NS' is up."
+    remove_rules_for_ip "$addr"
+    "${SUDO[@]}" ip route replace default dev "$WG_IFACE" table "$VPN_TABLE"
+    "${SUDO[@]}" ip rule add from "$addr" table "$VPN_TABLE" pref "$RULE_PREF"
+
+    tries=0
+    hs=""
+    while [ "$tries" -lt 20 ]; do
+        hs="$("${SUDO[@]}" wg show "$WG_IFACE" latest-handshakes 2>/dev/null | awk 'NR == 1 { print $2 }' || true)"
+        if [ -n "$hs" ] && [ "$hs" != "0" ]; then
+            break
+        fi
+        sleep 0.5
+        tries=$((tries + 1))
+    done
+    if [ -z "$hs" ] || [ "$hs" = "0" ]; then
+        die "WireGuard handshake failed. Check that UDP to ${endpoint} is not blocked."
+    fi
+
+    if command -v curl >/dev/null 2>&1; then
+        if ! curl -4 --interface "$addr" -fsS --max-time 10 -o /dev/null https://www.roblox.com/; then
+            die "VPN tunnel is up but Roblox is unreachable through it."
+        fi
+    fi
+
+    echo "VPN interface '$WG_IFACE' is up on $addr."
 }
 
 wg_down() {
-    if ns_exists; then
-        "${SUDO[@]}" ip netns exec "$NS" wg-quick down "$TMP_CONF" 2>/dev/null || true
-        "${SUDO[@]}" ip netns del "$NS" 2>/dev/null || true
+    local addr=""
+
+    if "${SUDO[@]}" test -r "$ADDR_FILE"; then
+        addr="$("${SUDO[@]}" cat "$ADDR_FILE" 2>/dev/null || true)"
     fi
-    "${SUDO[@]}" rm -rf "$DNS_DIR" "$RUN_DIR"
+    remove_rules_for_ip "$addr"
+    "${SUDO[@]}" ip route del default dev "$WG_IFACE" table "$VPN_TABLE" 2>/dev/null || true
+    if vpn_interface_exists; then
+        "${SUDO[@]}" wg-quick down "$TMP_CONF" >/dev/null 2>&1 || "${SUDO[@]}" ip link del "$WG_IFACE" 2>/dev/null || true
+    fi
+    "${SUDO[@]}" rm -rf "$RUN_DIR"
     STARTED_NS=0
-    echo "VPN namespace '$NS' is down."
+    echo "VPN interface '$WG_IFACE' is down."
 }
 
 status() {
-    if ! ns_exists; then
-        echo "VPN namespace '$NS': down"
+    local addr=""
+
+    if ! vpn_interface_exists; then
+        echo "VPN interface '$WG_IFACE': down"
         return 0
     fi
 
-    echo "VPN namespace '$NS': up"
-    "${SUDO[@]}" ip netns exec "$NS" wg show
-    if command -v curl >/dev/null 2>&1; then
+    echo "VPN interface '$WG_IFACE': up"
+    "${SUDO[@]}" wg show "$WG_IFACE"
+    if "${SUDO[@]}" test -r "$ADDR_FILE"; then
+        addr="$("${SUDO[@]}" cat "$ADDR_FILE" 2>/dev/null || true)"
+    fi
+    if [ -n "$addr" ] && command -v curl >/dev/null 2>&1; then
         printf 'VPN IP: '
-        "${SUDO[@]}" ip netns exec "$NS" curl -4 -fsS --max-time 15 https://ifconfig.me || echo "unavailable"
+        curl -4 --interface "$addr" -fsS --max-time 15 https://ifconfig.me || echo "unavailable"
         echo
         printf 'Normal IP: '
         curl -4 -fsS --max-time 15 https://ifconfig.me || echo "unavailable"
@@ -310,7 +354,8 @@ root_mode() {
     local env_file="$1"
     local wg_conf="$2"
     local app="$3"
-    shift 3
+    local shim_lib="$4"
+    shift 4
 
     [ "$(id -u)" -eq 0 ] || die "internal mode"
     local user="${SUDO_USER:-}"
@@ -318,8 +363,10 @@ root_mode() {
 
     WG_CONF="$wg_conf"
     NIGHTCAP_APP="$app"
+    SHIM_LIB="$shim_lib"
     check_deps
     check_files
+    [ -r "$SHIM_LIB" ] || die "VPN shim library is missing. Run install again."
 
     local -a user_env=()
     mapfile -d '' -t user_env < "$env_file" || die "cannot read environment"
@@ -327,7 +374,7 @@ root_mode() {
     local entry
     for entry in "${user_env[@]}"; do
         case "$entry" in
-            SUDO_*=*) continue ;;
+            SUDO_*=*|LD_PRELOAD=*|NIGHTCAP_VPN_BIND_IP=*) continue ;;
         esac
         env_args+=("$entry")
     done
@@ -351,9 +398,13 @@ root_mode() {
     trap 'root_cleanup; exit 130' INT TERM HUP
     wg_up
 
-    echo "Launching Nightcap inside '$NS'..."
+    local bind_ip
+    bind_ip="$(cat "$ADDR_FILE")"
+    env_args+=("LD_PRELOAD=$SHIM_LIB" "NIGHTCAP_VPN_BIND_IP=$bind_ip")
+
+    echo "Launching Nightcap through Proton VPN..."
     local rc=0
-    ip netns exec "$NS" runuser -u "$user" -- env -i "${env_args[@]}" "$NIGHTCAP_APP" "$@" || rc=$?
+    runuser -u "$user" -- env -i "${env_args[@]}" "$NIGHTCAP_APP" "$@" || rc=$?
     return "$rc"
 }
 
@@ -361,6 +412,7 @@ run_nightcap() {
     resolve_nightcap
     resolve_wg
     check_deps
+    [ -r "$SHIM_LIB" ] || die "VPN shim library is missing. Run install again."
     sudo_ready
 
     ENV_FILE="$(mktemp "${TMPDIR:-/tmp}/nightcap-vpn-env.XXXXXX")"
@@ -369,7 +421,7 @@ run_nightcap() {
     env -0 > "$ENV_FILE"
 
     echo "Starting Nightcap with Proton VPN..."
-    "${SUDO[@]}" "$SCRIPT_PATH" __root "$ENV_FILE" "$WG_CONF" "$NIGHTCAP_APP" "$@"
+    "${SUDO[@]}" "$SCRIPT_PATH" __root "$ENV_FILE" "$WG_CONF" "$NIGHTCAP_APP" "$SHIM_LIB" "$@"
 }
 
 write_desktop_entry() {
@@ -431,7 +483,7 @@ install_self() {
     local bin_path="${bin_dir}/nightcap-vpn"
     local desktop_dir="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
     local desktop="${desktop_dir}/io.github.CoderDayton.nightcap.appimage.desktop"
-    local cmd
+    local cmd cc_cmd shim_src_in tmp_lib
 
     if [ $# -gt 0 ]; then
         WG_CONF="$1"
@@ -443,17 +495,50 @@ install_self() {
     resolve_nightcap
     resolve_wg
 
-    mkdir -p "$bin_dir" "$CONFIG_DIR" "$desktop_dir"
+    shim_src_in="${NIGHTCAP_VPN_SHIM_SRC:-}"
+    if [ -z "$shim_src_in" ] || [ ! -r "$shim_src_in" ]; then
+        if [ -r "$(dirname "$SCRIPT_PATH")/nightcap-vpn-shim.c" ]; then
+            shim_src_in="$(dirname "$SCRIPT_PATH")/nightcap-vpn-shim.c"
+        elif [ -r "$SHIM_SRC" ]; then
+            shim_src_in="$SHIM_SRC"
+        else
+            die "shim source nightcap-vpn-shim.c not found"
+        fi
+    fi
+
+    cc_cmd="${CC:-cc}"
+    if ! command -v "$cc_cmd" >/dev/null 2>&1; then
+        if command -v gcc >/dev/null 2>&1; then
+            cc_cmd=gcc
+        else
+            die "C compiler not found. Install gcc (or clang) and run install again."
+        fi
+    fi
+
+    mkdir -p "$bin_dir" "$CONFIG_DIR" "$desktop_dir" "$DATA_DIR"
     if [ "$SCRIPT_PATH" != "$(readlink -f -- "$bin_path" 2>/dev/null || true)" ]; then
         install -m 755 "$SCRIPT_PATH" "$bin_path"
     fi
     chmod 755 "$bin_path"
 
-    printf 'WG_CONF=%q\nNIGHTCAP_APP=%q\n' "$WG_CONF" "$NIGHTCAP_APP" > "$CONFIG_FILE"
+    if [ "$(readlink -f -- "$shim_src_in")" != "$(readlink -f -- "$SHIM_SRC" 2>/dev/null || true)" ]; then
+        install -m 644 "$shim_src_in" "$SHIM_SRC"
+    fi
+
+    tmp_lib="${SHIM_LIB}.tmp.$$"
+    if ! "$cc_cmd" -O2 -shared -fPIC -o "$tmp_lib" "$SHIM_SRC" -ldl; then
+        rm -f -- "$tmp_lib"
+        die "failed to compile VPN shim"
+    fi
+    chmod 755 "$tmp_lib"
+    mv -f -- "$tmp_lib" "$SHIM_LIB"
+
+    printf 'WG_CONF=%q\nNIGHTCAP_APP=%q\nSHIM_LIB=%q\n' "$WG_CONF" "$NIGHTCAP_APP" "$SHIM_LIB" > "$CONFIG_FILE"
     chmod 600 "$CONFIG_FILE"
     write_desktop_entry "$desktop" "$bin_path" "$NIGHTCAP_APP"
 
     echo "Installed: $bin_path"
+    echo "VPN shim: $SHIM_LIB"
     echo "WG config: $WG_CONF"
     echo "Nightcap: $NIGHTCAP_APP"
     echo "Desktop entry: $desktop"
@@ -471,7 +556,7 @@ install_self() {
 
 if [ "${1:-}" = "__root" ]; then
     shift
-    [ $# -ge 3 ] || die "invalid internal invocation"
+    [ $# -ge 4 ] || die "invalid internal invocation"
     root_mode "$@"
     exit $?
 fi
@@ -505,7 +590,9 @@ case "$cmd" in
         check_deps
         resolve_wg
         sudo_ready
+        trap 'if [ "$STARTED_NS" -eq 1 ]; then wg_down; fi' EXIT
         wg_up
+        trap - EXIT
         ;;
     stop)
         sudo_ready
@@ -516,7 +603,9 @@ case "$cmd" in
         resolve_wg
         sudo_ready
         wg_down
+        trap 'if [ "$STARTED_NS" -eq 1 ]; then wg_down; fi' EXIT
         wg_up
+        trap - EXIT
         ;;
     status)
         sudo_ready

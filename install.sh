@@ -10,12 +10,14 @@ command -v curl >/dev/null 2>&1 || {
     exit 1
 }
 
-mkdir -p "$BIN_DIR"
-tmp="$(mktemp "${BIN_DIR}/.nightcap-vpn.XXXXXX")"
-trap 'rm -f -- "$tmp"' EXIT
-curl -fsSL "$REPO_RAW/nightcap-vpn" -o "$tmp"
-chmod 755 "$tmp"
-mv "$tmp" "$BIN_PATH"
-trap - EXIT
+tmpdir="$(mktemp -d "${TMPDIR:-/tmp}/nightcap-vpn.XXXXXX")"
+trap 'rm -rf -- "$tmpdir"' EXIT
 
-exec "$BIN_PATH" install "$@"
+curl -fsSL "$REPO_RAW/nightcap-vpn" -o "$tmpdir/nightcap-vpn"
+curl -fsSL "$REPO_RAW/nightcap-vpn-shim.c" -o "$tmpdir/nightcap-vpn-shim.c"
+chmod 755 "$tmpdir/nightcap-vpn"
+
+mkdir -p "$BIN_DIR"
+install -m 755 "$tmpdir/nightcap-vpn" "$BIN_PATH"
+
+NIGHTCAP_VPN_SHIM_SRC="$tmpdir/nightcap-vpn-shim.c" "$BIN_PATH" install "$@"
