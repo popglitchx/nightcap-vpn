@@ -86,7 +86,7 @@ Name resolution uses your normal system resolver; Nightcap's game and web traffi
 ## Commands
 
 ```bash
-nightcap-vpn run       # launch Nightcap through the VPN (default)
+nightcap-vpn run       # launch the game through the VPN (default, skips launcher)
 nightcap-vpn start     # start the VPN only
 nightcap-vpn stop      # stop the VPN
 nightcap-vpn restart   # restart the VPN

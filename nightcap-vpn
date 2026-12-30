@@ -479,6 +479,13 @@ root_mode() {
 }
 
 run_nightcap() {
+    local -a app_args=("$@")
+    if [ "${#app_args[@]}" -eq 0 ]; then
+        # Skip the Nightcap launcher: its Play button starts a nested AppImage
+        # that drops LD_PRELOAD, so launch the game directly instead.
+        app_args=(--play)
+    fi
+
     resolve_nightcap
     resolve_wg
     check_deps
@@ -496,7 +503,7 @@ run_nightcap() {
 
     say "Starting Nightcap with Proton VPN..."
     local rc=0
-    "${SUDO[@]}" "$SCRIPT_PATH" __root "$ENV_FILE" "$WG_CONF" "$NIGHTCAP_APP" "$SHIM_LIB" "$LOG_FILE" "$@" || rc=$?
+    "${SUDO[@]}" "$SCRIPT_PATH" __root "$ENV_FILE" "$WG_CONF" "$NIGHTCAP_APP" "$SHIM_LIB" "$LOG_FILE" "${app_args[@]}" || rc=$?
     if [ "$rc" -ne 0 ]; then
         local err
         err="$(grep -E 'nightcap-vpn: ' "$LOG_FILE" 2>/dev/null | tail -n 1 | sed -E 's/^[0-9-]+ [0-9:]+ nightcap-vpn: //' || true)"
