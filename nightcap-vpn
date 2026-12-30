@@ -1,0 +1,529 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+NS="ncvpn"
+RUN_DIR="/run/nightcap-vpn"
+TMP_CONF="${RUN_DIR}/wg.conf"
+DNS_DIR="/etc/netns/${NS}"
+SCRIPT_PATH="$(readlink -f -- "${BASH_SOURCE[0]}")"
+
+CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/nightcap-vpn"
+CONFIG_FILE="${CONFIG_DIR}/config"
+ENV_WG_CONF="${WG_CONF:-}"
+ENV_NIGHTCAP_APP="${NIGHTCAP_APP:-}"
+WG_CONF=""
+NIGHTCAP_APP=""
+
+SUDO=()
+ASKPASS_FILE=""
+ENV_FILE=""
+STARTED_NS=0
+
+# User-facing mode may read the user's saved paths. The root helper gets
+# explicit paths as arguments and never sources user files.
+if [ "${1:-}" != "__root" ] && [ -r "$CONFIG_FILE" ]; then
+    # shellcheck disable=SC1090
+    . "$CONFIG_FILE"
+fi
+if [ -n "$ENV_WG_CONF" ]; then
+    WG_CONF="$ENV_WG_CONF"
+fi
+if [ -n "$ENV_NIGHTCAP_APP" ]; then
+    NIGHTCAP_APP="$ENV_NIGHTCAP_APP"
+fi
+
+usage() {
+    cat <<EOF
+Usage: $(basename "$0") [run|install|start|stop|restart|status]
+
+  run      Start the VPN namespace if needed, launch Nightcap, stop it on exit
+  install  Install this launcher and point Nightcap's menu entry at it
+  start    Start the VPN namespace only
+  stop     Stop the VPN namespace
+  restart  Stop, then start the VPN namespace
+  status   Show namespace, WireGuard, and IP status
+
+Environment overrides:
+  WG_CONF       Proton WireGuard .conf file
+  NIGHTCAP_APP  Nightcap AppImage path
+  NIGHTCAP_VPN_BIN_DIR  Install directory for the install command
+EOF
+}
+
+cleanup_temp() {
+    if [ -n "$ASKPASS_FILE" ]; then
+        rm -f -- "$ASKPASS_FILE"
+    fi
+    if [ -n "$ENV_FILE" ]; then
+        rm -f -- "$ENV_FILE"
+    fi
+    return 0
+}
+trap cleanup_temp EXIT
+
+notify_error() {
+    local message="$*"
+    printf 'nightcap-vpn: %s\n' "$message" >&2
+    if [ ! -t 2 ] && [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] && command -v zenity >/dev/null 2>&1; then
+        zenity --error --title="Nightcap VPN" --text="$message" >/dev/null 2>&1 || true
+    fi
+}
+
+die() {
+    notify_error "$*"
+    exit 1
+}
+
+need() {
+    command -v "$1" >/dev/null 2>&1 || die "missing required command: $1"
+}
+
+check_deps() {
+    local cmd
+    for cmd in ip wg-quick runuser awk grep sed tee; do
+        need "$cmd"
+    done
+}
+
+detect_nightcap() {
+    local candidate desktop
+
+    if [ -n "${NIGHTCAP_APP:-}" ]; then
+        printf '%s\n' "$NIGHTCAP_APP"
+        return 0
+    fi
+
+    desktop="${XDG_DATA_HOME:-$HOME/.local/share}/applications/io.github.CoderDayton.nightcap.appimage.desktop"
+    if [ -r "$desktop" ]; then
+        candidate="$(awk '/^TryExec=/{sub(/^TryExec=/,""); print; exit}' "$desktop")"
+        if [ -n "$candidate" ] && [ -x "$candidate" ]; then
+            printf '%s\n' "$candidate"
+            return 0
+        fi
+    fi
+
+    for candidate in \
+        "$HOME/AppImages/nightcap.appImage" \
+        "$HOME/AppImages/Nightcap.AppImage" \
+        "$HOME/Applications/nightcap.appImage" \
+        "$HOME/Downloads/nightcap.appImage" \
+        "$(command -v mocktail 2>/dev/null || true)" \
+        "$(command -v nightcap 2>/dev/null || true)"; do
+        if [ -n "$candidate" ] && [ -x "$candidate" ]; then
+            printf '%s\n' "$candidate"
+            return 0
+        fi
+    done
+
+    candidate="$(
+        find "$HOME/AppImages" "$HOME/Applications" "$HOME/Downloads" "$HOME/.local/bin" \
+            -maxdepth 2 -type f \( -iname 'nightcap*.appimage' -o -iname 'mocktail' \) -perm -u+x \
+            -print 2>/dev/null | head -n 1 || true
+    )"
+    if [ -n "$candidate" ]; then
+        printf '%s\n' "$candidate"
+    fi
+    return 0
+}
+
+detect_wg_conf() {
+    local candidate
+
+    if [ -n "${WG_CONF:-}" ]; then
+        printf '%s\n' "$WG_CONF"
+        return 0
+    fi
+
+    candidate="$(
+        {
+            find "$HOME/Downloads" -maxdepth 2 -type f \
+                \( -iname 'wg-*.conf' -o -iname '*proton*.conf' \) \
+                -printf '%T@ %p\n' 2>/dev/null
+            find "$HOME" -maxdepth 1 -type f \
+                \( -iname 'wg-*.conf' -o -iname '*proton*.conf' \) \
+                -printf '%T@ %p\n' 2>/dev/null
+        } | sort -nr | head -n 1 | cut -d' ' -f2- || true
+    )"
+    if [ -n "$candidate" ]; then
+        printf '%s\n' "$candidate"
+    fi
+    return 0
+}
+
+resolve_nightcap() {
+    NIGHTCAP_APP="$(detect_nightcap)"
+    [ -n "$NIGHTCAP_APP" ] || die "Nightcap AppImage not found. Set NIGHTCAP_APP=/path/to/nightcap.appImage or run install."
+    [ -x "$NIGHTCAP_APP" ] || die "Nightcap AppImage is not executable: $NIGHTCAP_APP"
+}
+
+resolve_wg() {
+    WG_CONF="$(detect_wg_conf)"
+    [ -n "$WG_CONF" ] || die "Proton WireGuard config not found. Set WG_CONF=/path/to/wg.conf or run install."
+    [ -r "$WG_CONF" ] || die "WireGuard config is not readable: $WG_CONF"
+}
+
+check_files() {
+    [ -n "$WG_CONF" ] || die "WireGuard config is not set."
+    [ -n "$NIGHTCAP_APP" ] || die "Nightcap AppImage is not set."
+    [ -r "$WG_CONF" ] || die "WireGuard config is not readable: $WG_CONF"
+    [ -x "$NIGHTCAP_APP" ] || die "Nightcap AppImage is not executable: $NIGHTCAP_APP"
+}
+
+init_sudo() {
+    if [ "${#SUDO[@]}" -gt 0 ]; then
+        return 0
+    fi
+    need sudo
+    if [ -t 0 ] && [ -t 1 ]; then
+        SUDO=(sudo)
+        return 0
+    fi
+
+    local helper
+    if command -v zenity >/dev/null 2>&1; then
+        helper='zenity --password --title="Nightcap VPN"'
+    elif command -v kdialog >/dev/null 2>&1; then
+        helper='kdialog --password "Nightcap VPN"'
+    elif command -v yad >/dev/null 2>&1; then
+        helper='yad --entry --hide-text --title="Nightcap VPN"'
+    elif command -v rofi >/dev/null 2>&1; then
+        helper='rofi -dmenu -password -p "Nightcap VPN"'
+    else
+        die "No graphical password prompt found. Install zenity or run from a terminal."
+    fi
+
+    ASKPASS_FILE="$(mktemp "${TMPDIR:-/tmp}/nightcap-vpn-askpass.XXXXXX")"
+    printf '#!/usr/bin/env bash\nexec %s\n' "$helper" > "$ASKPASS_FILE"
+    chmod 700 "$ASKPASS_FILE"
+    export SUDO_ASKPASS="$ASKPASS_FILE"
+    SUDO=(sudo -A)
+}
+
+sudo_ready() {
+    init_sudo
+    "${SUDO[@]}" -v || die "VPN authentication failed or was cancelled"
+}
+
+ns_exists() {
+    "${SUDO[@]}" ip netns list 2>/dev/null | awk -v ns="$NS" '$1 == ns { found = 1 } END { exit !found }'
+}
+
+wg_up() {
+    local addr dns
+
+    if ns_exists; then
+        echo "VPN namespace '$NS' is already up."
+        STARTED_NS=0
+        return 0
+    fi
+
+    addr="$(awk -F= '
+        /^[[:space:]]*Address[[:space:]]*=/ {
+            v = $2
+            sub(/#.*/, "", v)
+            split(v, a, ",")
+            gsub(/[[:space:]]/, "", a[1])
+            print a[1]
+            exit
+        }
+    ' "$WG_CONF")"
+    dns="$(awk -F= '
+        /^[[:space:]]*DNS[[:space:]]*=/ {
+            v = $2
+            sub(/#.*/, "", v)
+            split(v, a, ",")
+            gsub(/[[:space:]]/, "", a[1])
+            print a[1]
+            exit
+        }
+    ' "$WG_CONF")"
+
+    [ -n "$addr" ] || die "no Address line found in $WG_CONF"
+    [ -n "$dns" ] || dns="1.1.1.1"
+    case "$addr" in
+        *:*) die "first Address is not IPv4: $addr" ;;
+    esac
+
+    "${SUDO[@]}" ip netns add "$NS"
+    STARTED_NS=1
+    "${SUDO[@]}" mkdir -p "$DNS_DIR"
+    printf 'nameserver %s\n' "$dns" | "${SUDO[@]}" tee "$DNS_DIR/resolv.conf" >/dev/null
+    "${SUDO[@]}" install -d -m 700 -o root -g root "$RUN_DIR"
+
+    # Keep only normal WireGuard keys. In particular, never pass PreUp,
+    # PostUp, PreDown, or PostDown from the user's file to wg-quick as root.
+    awk '
+        /^[[:space:]]*\[(Interface|Peer)\][[:space:]]*$/ { print; next }
+        /^[[:space:]]*(Address|PrivateKey|ListenPort|MTU|PublicKey|PresharedKey|Endpoint|PersistentKeepalive|AllowedIPs)[[:space:]]*=/ { print; next }
+    ' "$WG_CONF" \
+        | sed -E "s|^[[:space:]]*Address[[:space:]]*=.*|Address = ${addr}|; s|^[[:space:]]*AllowedIPs[[:space:]]*=.*|AllowedIPs = 0.0.0.0/0|" \
+        | "${SUDO[@]}" tee "$TMP_CONF" >/dev/null
+    "${SUDO[@]}" chmod 600 "$TMP_CONF"
+
+    "${SUDO[@]}" ip netns exec "$NS" ip link set lo up
+
+    if ! "${SUDO[@]}" ip netns exec "$NS" wg-quick up "$TMP_CONF"; then
+        "${SUDO[@]}" ip netns del "$NS" 2>/dev/null || true
+        "${SUDO[@]}" rm -rf "$DNS_DIR" "$RUN_DIR"
+        STARTED_NS=0
+        die "WireGuard failed to start"
+    fi
+
+    echo "VPN namespace '$NS' is up."
+}
+
+wg_down() {
+    if ns_exists; then
+        "${SUDO[@]}" ip netns exec "$NS" wg-quick down "$TMP_CONF" 2>/dev/null || true
+        "${SUDO[@]}" ip netns del "$NS" 2>/dev/null || true
+    fi
+    "${SUDO[@]}" rm -rf "$DNS_DIR" "$RUN_DIR"
+    STARTED_NS=0
+    echo "VPN namespace '$NS' is down."
+}
+
+status() {
+    if ! ns_exists; then
+        echo "VPN namespace '$NS': down"
+        return 0
+    fi
+
+    echo "VPN namespace '$NS': up"
+    "${SUDO[@]}" ip netns exec "$NS" wg show
+    if command -v curl >/dev/null 2>&1; then
+        printf 'VPN IP: '
+        "${SUDO[@]}" ip netns exec "$NS" curl -4 -fsS --max-time 15 https://ifconfig.me || echo "unavailable"
+        echo
+        printf 'Normal IP: '
+        curl -4 -fsS --max-time 15 https://ifconfig.me || echo "unavailable"
+        echo
+    fi
+}
+
+root_cleanup() {
+    if [ "$STARTED_NS" -eq 1 ]; then
+        wg_down
+    fi
+}
+
+root_mode() {
+    local env_file="$1"
+    local wg_conf="$2"
+    local app="$3"
+    shift 3
+
+    [ "$(id -u)" -eq 0 ] || die "internal mode"
+    local user="${SUDO_USER:-}"
+    [ -n "$user" ] && [ "$user" != "root" ] || die "run this as your normal user"
+
+    WG_CONF="$wg_conf"
+    NIGHTCAP_APP="$app"
+    check_deps
+    check_files
+
+    local -a user_env=()
+    mapfile -d '' -t user_env < "$env_file" || die "cannot read environment"
+    local -a env_args=()
+    local entry
+    for entry in "${user_env[@]}"; do
+        case "$entry" in
+            SUDO_*=*) continue ;;
+        esac
+        env_args+=("$entry")
+    done
+
+    local user_home
+    user_home="$(awk -F: -v u="$user" '$1 == u { print $6; exit }' /etc/passwd)"
+    [ -n "$user_home" ] || die "cannot find home directory for $user"
+    env_args+=("HOME=$user_home" "USER=$user" "LOGNAME=$user")
+
+    local has_sdl=0
+    for entry in "${env_args[@]}"; do
+        case "$entry" in
+            SDL_VIDEODRIVER=*) has_sdl=1; break ;;
+        esac
+    done
+    if [ "$has_sdl" -eq 0 ]; then
+        env_args+=("SDL_VIDEODRIVER=wayland,x11")
+    fi
+
+    trap 'root_cleanup' EXIT
+    trap 'root_cleanup; exit 130' INT TERM HUP
+    wg_up
+
+    echo "Launching Nightcap inside '$NS'..."
+    local rc=0
+    ip netns exec "$NS" runuser -u "$user" -- env -i "${env_args[@]}" "$NIGHTCAP_APP" "$@" || rc=$?
+    return "$rc"
+}
+
+run_nightcap() {
+    resolve_nightcap
+    resolve_wg
+    check_deps
+    sudo_ready
+
+    ENV_FILE="$(mktemp "${TMPDIR:-/tmp}/nightcap-vpn-env.XXXXXX")"
+    chmod 600 "$ENV_FILE"
+    export SDL_VIDEODRIVER="${SDL_VIDEODRIVER:-wayland,x11}"
+    env -0 > "$ENV_FILE"
+
+    echo "Starting Nightcap with Proton VPN..."
+    "${SUDO[@]}" "$SCRIPT_PATH" __root "$ENV_FILE" "$WG_CONF" "$NIGHTCAP_APP" "$@"
+}
+
+write_desktop_entry() {
+    local desktop="$1"
+    local wrapper="$2"
+    local app="$3"
+    local icon="io.github.CoderDayton.nightcap"
+    local tmp
+
+    if [ -r "$HOME/.local/share/mocktail/appimage-icon.svg" ]; then
+        icon="$HOME/.local/share/mocktail/appimage-icon.svg"
+    fi
+
+    tmp="$(mktemp "$(dirname "$desktop")/.nightcap-vpn-desktop.XXXXXX")"
+    if [ -r "$desktop" ]; then
+        awk -v wrapper="$wrapper" '
+            BEGIN { action = 0; main_exec_done = 0 }
+            /^\[Desktop Action / { action = 1 }
+            /^TryExec=/ && !action { print "TryExec=" wrapper; next }
+            /^Exec=/ && !action && !main_exec_done {
+                print "Exec=\"" wrapper "\" %u"
+                main_exec_done = 1
+                next
+            }
+            { print }
+        ' "$desktop" > "$tmp"
+    else
+        cat > "$tmp" <<EOF
+[Desktop Entry]
+Type=Application
+Name=Nightcap
+GenericName=Roblox Player
+Comment=Play Roblox on Linux
+TryExec=$wrapper
+Exec="$wrapper" %u
+Icon=$icon
+StartupWMClass=io.github.CoderDayton.nightcap
+Categories=Game;
+Terminal=false
+MimeType=x-scheme-handler/roblox;x-scheme-handler/roblox-player;
+X-Nightcap-AppImage=true
+Actions=settings;show-location;
+
+[Desktop Action settings]
+Name=Settings
+Exec="$app" --settings
+
+[Desktop Action show-location]
+Name=Show Server Location
+Exec="$app" --show-location
+EOF
+    fi
+    mv "$tmp" "$desktop"
+    chmod 644 "$desktop"
+}
+
+install_self() {
+    local bin_dir="${NIGHTCAP_VPN_BIN_DIR:-$HOME/.local/bin}"
+    local bin_path="${bin_dir}/nightcap-vpn"
+    local desktop_dir="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
+    local desktop="${desktop_dir}/io.github.CoderDayton.nightcap.appimage.desktop"
+    local cmd
+
+    if [ $# -gt 0 ]; then
+        WG_CONF="$1"
+    fi
+    if [ $# -gt 1 ]; then
+        NIGHTCAP_APP="$2"
+    fi
+
+    resolve_nightcap
+    resolve_wg
+
+    mkdir -p "$bin_dir" "$CONFIG_DIR" "$desktop_dir"
+    if [ "$SCRIPT_PATH" != "$(readlink -f -- "$bin_path" 2>/dev/null || true)" ]; then
+        install -m 755 "$SCRIPT_PATH" "$bin_path"
+    fi
+    chmod 755 "$bin_path"
+
+    printf 'WG_CONF=%q\nNIGHTCAP_APP=%q\n' "$WG_CONF" "$NIGHTCAP_APP" > "$CONFIG_FILE"
+    chmod 600 "$CONFIG_FILE"
+    write_desktop_entry "$desktop" "$bin_path" "$NIGHTCAP_APP"
+
+    echo "Installed: $bin_path"
+    echo "WG config: $WG_CONF"
+    echo "Nightcap: $NIGHTCAP_APP"
+    echo "Desktop entry: $desktop"
+    echo "Launch Nightcap from your app launcher."
+
+    for cmd in ip wg-quick runuser sudo; do
+        if ! command -v "$cmd" >/dev/null 2>&1; then
+            echo "Warning: missing command '$cmd'. Install wireguard-tools, iproute2, util-linux, and sudo." >&2
+        fi
+    done
+    if ! command -v zenity >/dev/null 2>&1 && ! command -v kdialog >/dev/null 2>&1 && ! command -v yad >/dev/null 2>&1 && ! command -v rofi >/dev/null 2>&1; then
+        echo "Warning: no graphical password prompt found. Install zenity." >&2
+    fi
+}
+
+if [ "${1:-}" = "__root" ]; then
+    shift
+    [ $# -ge 3 ] || die "invalid internal invocation"
+    root_mode "$@"
+    exit $?
+fi
+
+if [ "$(id -u)" -eq 0 ]; then
+    die "run this as your normal user, not with sudo"
+fi
+
+cmd="run"
+if [ $# -gt 0 ]; then
+    case "$1" in
+        run|start|stop|restart|status|install|help|-h|--help)
+            cmd="$1"
+            shift
+            ;;
+    esac
+fi
+
+case "$cmd" in
+    help|-h|--help)
+        usage
+        exit 0
+        ;;
+    install)
+        install_self "$@"
+        ;;
+    run)
+        run_nightcap "$@"
+        ;;
+    start)
+        check_deps
+        resolve_wg
+        sudo_ready
+        wg_up
+        ;;
+    stop)
+        sudo_ready
+        wg_down
+        ;;
+    restart)
+        check_deps
+        resolve_wg
+        sudo_ready
+        wg_down
+        wg_up
+        ;;
+    status)
+        sudo_ready
+        status
+        ;;
+    *)
+        usage >&2
+        exit 2
+        ;;
+esac
