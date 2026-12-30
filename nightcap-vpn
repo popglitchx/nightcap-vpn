@@ -80,7 +80,7 @@ need() {
 
 check_deps() {
     local cmd
-    for cmd in ip wg-quick runuser awk grep sed tee; do
+    for cmd in ip wg wg-quick runuser awk grep sed tee; do
         need "$cmd"
     done
 }
@@ -459,7 +459,7 @@ install_self() {
     echo "Desktop entry: $desktop"
     echo "Launch Nightcap from your app launcher."
 
-    for cmd in ip wg-quick runuser sudo; do
+    for cmd in ip wg wg-quick runuser sudo; do
         if ! command -v "$cmd" >/dev/null 2>&1; then
             echo "Warning: missing command '$cmd'. Install wireguard-tools, iproute2, util-linux, and sudo." >&2
         fi
