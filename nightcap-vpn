@@ -297,8 +297,8 @@ wg_up() {
     fi
 
     if command -v curl >/dev/null 2>&1; then
-        if ! curl -4 --interface "$addr" -fsS --max-time 10 -o /dev/null https://www.roblox.com/; then
-            die "VPN tunnel is up but Roblox is unreachable through it."
+        if ! curl -4 --interface "$addr" -fsS --max-time 15 -o /dev/null https://api.ipify.org/; then
+            die "VPN tunnel is up but internet is unreachable through it."
         fi
     fi
 
