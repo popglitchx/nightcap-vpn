@@ -184,45 +184,216 @@ show_status() {
 }
 
 pick_gui() {
-    local mode choice
+    local mode choice can_float=0
     mode="$(current_mode)"
 
-    if ! command -v zenity >/dev/null 2>&1; then
-        printf 'zenity is required for the mode picker.\n' >&2
+    if [ -n "${WAYLAND_DISPLAY:-}" ] && command -v python3 >/dev/null 2>&1; then
+        if python3 -c 'import gi; gi.require_version("Gdk", "3.0"); gi.require_version("Gtk", "3.0"); gi.require_version("GtkLayerShell", "0.1"); from gi.repository import Gtk, GtkLayerShell' >/dev/null 2>&1; then
+            can_float=1
+        fi
+    fi
+
+    if [ "$can_float" = "1" ]; then
+        python3 - "$mode" "$SCRIPT_PATH" <<'PY' || true
+import subprocess
+import sys
+import gi
+
+gi.require_version('Gdk', '3.0')
+gi.require_version('Gtk', '3.0')
+gi.require_version('GtkLayerShell', '0.1')
+from gi.repository import Gdk, Gtk, GtkLayerShell
+
+current = sys.argv[1] if len(sys.argv) > 1 else 'no-vpn'
+script = sys.argv[2] if len(sys.argv) > 2 else 'nightcap-mode'
+selected = current if current in ('vpn', 'no-vpn') else 'no-vpn'
+applied = False
+
+win = Gtk.Window(title='Nightcap Default Mode')
+win.set_decorated(False)
+win.set_resizable(False)
+win.set_app_paintable(True)
+visual = win.get_screen().get_rgba_visual()
+if visual is not None:
+    win.set_visual(visual)
+win.set_keep_above(True)
+win.set_type_hint(Gdk.WindowTypeHint.DIALOG)
+
+display = Gdk.Display.get_default()
+monitor = display.get_primary_monitor() or display.get_monitor(0)
+geom = monitor.get_geometry()
+win_width = 400
+win_height = 250
+left = max(0, (geom.width - win_width) // 2)
+top = max(0, (geom.height - win_height) // 2)
+
+GtkLayerShell.init_for_window(win)
+GtkLayerShell.set_namespace(win, 'nightcap-mode')
+GtkLayerShell.set_layer(win, GtkLayerShell.Layer.OVERLAY)
+GtkLayerShell.set_anchor(win, GtkLayerShell.Edge.TOP, True)
+GtkLayerShell.set_anchor(win, GtkLayerShell.Edge.LEFT, True)
+GtkLayerShell.set_margin(win, GtkLayerShell.Edge.TOP, top)
+GtkLayerShell.set_margin(win, GtkLayerShell.Edge.LEFT, left)
+GtkLayerShell.set_keyboard_mode(win, GtkLayerShell.KeyboardMode.EXCLUSIVE)
+
+css = Gtk.CssProvider()
+css.load_from_data(b"""
+window {
+    background-color: transparent;
+}
+.card {
+    background-color: @theme_bg_color;
+    color: @theme_fg_color;
+    border-radius: 14px;
+    padding: 16px 18px;
+    border: 1px solid alpha(@theme_fg_color, 0.22);
+    box-shadow: 0 8px 28px rgba(0, 0, 0, 0.35);
+}
+.title {
+    font-weight: bold;
+    font-size: 15px;
+}
+.subtitle {
+    font-size: 11px;
+    color: alpha(@theme_fg_color, 0.72);
+}
+.status {
+    font-size: 12px;
+}
+.status.ok {
+    color: @theme_selected_bg_color;
+}
+button {
+    padding: 6px 12px;
+    border-radius: 9px;
+}
+""")
+Gtk.StyleContext.add_provider_for_screen(
+    Gdk.Screen.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+)
+
+outer = Gtk.Box()
+outer.set_size_request(360, -1)
+card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+card.get_style_context().add_class('card')
+
+title = Gtk.Label(label='Nightcap Default Mode', xalign=0)
+title.get_style_context().add_class('title')
+subtitle = Gtk.Label(label='Used by LinusWare and Roblox links', xalign=0)
+subtitle.get_style_context().add_class('subtitle')
+
+status = Gtk.Label(
+    label='Current default: ' + ('VPN' if current == 'vpn' else 'No VPN'),
+    xalign=0,
+)
+status.set_line_wrap(True)
+status.set_max_width_chars(42)
+status.get_style_context().add_class('status')
+
+rb_no = Gtk.RadioButton.new_with_label_from_widget(None, 'No VPN')
+rb_vpn = Gtk.RadioButton.new_with_label_from_widget(rb_no, 'VPN')
+if selected == 'vpn':
+    rb_vpn.set_active(True)
+else:
+    rb_no.set_active(True)
+
+def on_toggle(btn, mode):
+    global selected
+    if btn.get_active():
+        selected = mode
+
+rb_no.connect('toggled', on_toggle, 'no-vpn')
+rb_vpn.connect('toggled', on_toggle, 'vpn')
+
+buttons = Gtk.Box(spacing=8)
+buttons.set_halign(Gtk.Align.END)
+cancel_btn = Gtk.Button(label='Cancel')
+apply_btn = Gtk.Button(label='Set Default')
+buttons.pack_start(cancel_btn, False, False, 0)
+buttons.pack_start(apply_btn, False, False, 0)
+
+def apply_selected(*_args):
+    global applied
+    if applied:
+        win.close()
+        return
+    result = subprocess.run([script, selected], capture_output=True, text=True)
+    if result.returncode != 0:
+        status.set_text(result.stderr.strip() or 'Failed to change the default.')
+        return
+    applied = True
+    label = 'VPN' if selected == 'vpn' else 'No VPN'
+    status.set_text('Default set to ' + label + '. Restart LinusWare and Nightcap.')
+    status.get_style_context().add_class('ok')
+    rb_no.set_sensitive(False)
+    rb_vpn.set_sensitive(False)
+    cancel_btn.set_visible(False)
+    apply_btn.set_label('Close')
+
+def on_key(_widget, event):
+    key = event.keyval
+    if key == Gdk.KEY_Escape:
+        win.close()
+        return True
+    if key in (Gdk.KEY_Return, Gdk.KEY_KP_Enter):
+        apply_selected()
+        return True
+    if key in (Gdk.KEY_Tab, Gdk.KEY_ISO_Left_Tab, Gdk.KEY_Up, Gdk.KEY_Down):
+        if not applied:
+            if selected == 'vpn':
+                rb_no.set_active(True)
+            else:
+                rb_vpn.set_active(True)
+        return True
+    return False
+
+cancel_btn.connect('clicked', lambda *_: win.close())
+apply_btn.connect('clicked', apply_selected)
+win.connect('key-press-event', on_key)
+win.connect('destroy', Gtk.main_quit)
+
+card.pack_start(title, False, False, 0)
+card.pack_start(subtitle, False, False, 0)
+card.pack_start(status, False, False, 0)
+card.pack_start(rb_no, False, False, 0)
+card.pack_start(rb_vpn, False, False, 0)
+card.pack_start(buttons, False, False, 0)
+outer.pack_start(card, True, True, 0)
+win.add(outer)
+
+win.show_all()
+win.present()
+Gtk.main()
+PY
+        exit 0
+    elif command -v zenity >/dev/null 2>&1; then
+        local novpn_state vpn_state
+        if [ "$mode" = "vpn" ]; then
+            novpn_state="FALSE"
+            vpn_state="TRUE"
+        else
+            novpn_state="TRUE"
+            vpn_state="FALSE"
+        fi
+        choice="$(zenity --list \
+            --title="Nightcap Default" \
+            --text="Used by LinusWare and Roblox links" \
+            --radiolist \
+            --column=" " --column="Mode" --column="Description" \
+            "$novpn_state" "No VPN" "Launch Nightcap directly" \
+            "$vpn_state" "VPN" "Launch Nightcap through Proton VPN" \
+            --print-column=2 \
+            --width=360 --height=190 2>/dev/null)" || choice=""
+    else
+        printf 'No graphical picker available. Use nightcap-mode vpn or nightcap-mode no-vpn.\n' >&2
         exit 1
     fi
-
-    local novpn_state vpn_state
-    if [ "$mode" = "vpn" ]; then
-        novpn_state="FALSE"
-        vpn_state="TRUE"
-    else
-        novpn_state="TRUE"
-        vpn_state="FALSE"
-    fi
-
-    choice="$(zenity --list \
-        --title="Nightcap Default Mode" \
-        --text="Choose which Nightcap LinusWare and Roblox links use:" \
-        --radiolist \
-        --column=" " --column="Mode" --column="Description" \
-        "$novpn_state" "No VPN" "Launch Nightcap directly, without Proton VPN" \
-        "$vpn_state" "VPN" "Launch Nightcap through Proton VPN" \
-        --print-column=2 \
-        --width=600 --height=240 2>/dev/null)" || exit 0
 
     case "$choice" in
         "No VPN"|no-vpn|novpn) set_mode no-vpn ;;
         "VPN"|vpn) set_mode vpn ;;
         *) exit 0 ;;
     esac
-
-    mode="$(current_mode)"
-    if command -v notify-send >/dev/null 2>&1; then
-        notify-send -i "$ICON" "Nightcap default mode" \
-            "Now using $(mode_label "$mode"). Restart LinusWare and Nightcap to apply." \
-            >/dev/null 2>&1 || true
-    fi
 }
 
 case "${1:-gui}" in

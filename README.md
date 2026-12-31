@@ -2,13 +2,13 @@
 
 Run only Nightcap through a Proton VPN WireGuard tunnel on Linux. The rest of the system stays on your normal connection.
 
-The installer sets up two Nightcap launchers, `Nightcap (No VPN)` and `Nightcap (VPN)`, plus a small `Nightcap Default Mode` picker. The main `io.github.CoderDayton.nightcap.desktop` entry, which LinusWare and Roblox link handlers use, is set to No VPN by default and can be switched to VPN from the picker.
+The installer sets up two Nightcap launchers, `Nightcap (No VPN)` and `Nightcap (VPN)`, plus a small floating `Nightcap Default Mode` picker. The main `io.github.CoderDayton.nightcap.desktop` entry, which LinusWare and Roblox link handlers use, is set to No VPN by default and can be switched to VPN from the picker.
 
 This is for the free Proton VPN plan, which does not include split tunneling. It uses kernel WireGuard with policy routing and a small preload library that binds Nightcap's network sockets to the VPN address, so Nightcap's TCP and UDP game traffic go through Proton. It does not use Nightcap's HTTP/SOCKS proxy fields.
 
 ## What is not in this repo
 
-No Proton account, WireGuard config, private key, or server details are included. Every user downloads their own WireGuard config from their own Proton account.
+No Proton account, WireGuard config, private key, server details, or Roblox login is included. Every user downloads their own WireGuard config from their own Proton account and signs in with their own Roblox account.
 
 Get yours here:
 
@@ -23,12 +23,13 @@ Get yours here:
 - Nightcap AppImage installed and already able to launch
 - `wireguard-tools` (`wg-quick`), `iproute2` (`ip`), `util-linux` (`runuser`), `sudo`
 - `gcc` (or `clang`) to build the small preload library
-- `zenity` (or `kdialog`, `yad`, or `rofi`) for the password prompt when launching from the app menu
+- `zenity` (or `kdialog`, `yad`, or `rofi`) for the password prompt and the fallback mode picker
+- Optional: `python3-gobject`, `gtk3`, and `gtk-layer-shell` for the small floating Wayland mode picker
 
 Arch:
 
 ```bash
-sudo pacman -S wireguard-tools iproute2 util-linux sudo gcc zenity
+sudo pacman -S wireguard-tools iproute2 util-linux sudo gcc zenity python-gobject gtk3 gtk-layer-shell
 ```
 
 Debian or Ubuntu:
