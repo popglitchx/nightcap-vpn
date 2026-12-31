@@ -2,7 +2,7 @@
 
 Run only Nightcap through a Proton VPN WireGuard tunnel on Linux. The rest of the system stays on your normal connection.
 
-The installer sets up two Nightcap launchers, `Nightcap (No VPN)` and `Nightcap (VPN)`, plus a small floating `Nightcap Default Mode` picker. The main `io.github.CoderDayton.nightcap.desktop` entry, which LinusWare and Roblox link handlers use, is set to No VPN by default and can be switched to VPN from the picker.
+The installer sets up two Nightcap launchers, `Nightcap (No VPN)` and `Nightcap (VPN)` with its own icon and a small Proton VPN badge, plus a small floating `Nightcap Default Mode` picker with its own icon. The main `io.github.CoderDayton.nightcap.desktop` entry, which LinusWare and Roblox link handlers use, is set to No VPN by default and can be switched to VPN from the picker.
 
 This is for the free Proton VPN plan, which does not include split tunneling. It uses kernel WireGuard with policy routing and a small preload library that binds Nightcap's network sockets to the VPN address, so Nightcap's TCP and UDP game traffic go through Proton. It does not use Nightcap's HTTP/SOCKS proxy fields.
 
