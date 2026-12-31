@@ -2,6 +2,8 @@
 
 Run only Nightcap through a Proton VPN WireGuard tunnel on Linux. The rest of the system stays on your normal connection.
 
+The installer sets up two Nightcap launchers, `Nightcap (No VPN)` and `Nightcap (VPN)`, plus a small `Nightcap Default Mode` picker. The main `io.github.CoderDayton.nightcap.desktop` entry, which LinusWare and Roblox link handlers use, is set to No VPN by default and can be switched to VPN from the picker.
+
 This is for the free Proton VPN plan, which does not include split tunneling. It uses kernel WireGuard with policy routing and a small preload library that binds Nightcap's network sockets to the VPN address, so Nightcap's TCP and UDP game traffic go through Proton. It does not use Nightcap's HTTP/SOCKS proxy fields.
 
 ## What is not in this repo
@@ -61,17 +63,29 @@ curl -fsSL https://raw.githubusercontent.com/popglitchx/nightcap-vpn/main/instal
 
 The installer:
 
-- Copies the launcher to `~/.local/bin/nightcap-vpn`
+- Copies the launcher to `~/.local/bin/nightcap-vpn` and the mode picker to `~/.local/bin/nightcap-mode`
 - Builds the preload library in `~/.local/share/nightcap-vpn/libnightcap-vpn.so`
 - Saves your local paths in `~/.config/nightcap-vpn/config` with mode 600
-- Replaces any old Nightcap menu entries with one `Nightcap` launcher that uses the VPN
+- Creates `Nightcap (No VPN)`, `Nightcap (VPN)`, and `Nightcap Default Mode` menu entries
+- Makes No VPN the default main entry on a fresh install (LinusWare uses this entry)
 - Keeps any existing Roblox link handler (for example Sober) instead of overriding it
 
 ## Use
 
-Close any Nightcap window that was already open, then launch Nightcap from your app launcher.
+Choose which mode LinusWare and Roblox links should use:
 
-The first launch asks for your sudo password with a graphical prompt. It then:
+```bash
+nightcap-mode          # open the graphical picker
+nightcap-mode status   # show the current default
+nightcap-mode no-vpn   # make No VPN the default
+nightcap-mode vpn      # make VPN the default
+```
+
+The same picker is available in your app launcher as `Nightcap Default Mode`. Switching modes rewrites the main `io.github.CoderDayton.nightcap.desktop` entry, so restart LinusWare and close any running Nightcap window before launching again.
+
+You can still launch `Nightcap (No VPN)` or `Nightcap (VPN)` directly from the app launcher at any time.
+
+For VPN mode, the first launch asks for your sudo password with a graphical prompt. It then:
 
 1. Starts WireGuard on a private interface
 2. Adds a policy route for the VPN address only
@@ -92,7 +106,11 @@ nightcap-vpn start     # start the VPN only
 nightcap-vpn stop      # stop the VPN
 nightcap-vpn restart   # restart the VPN
 nightcap-vpn status    # show VPN and IP status
-nightcap-vpn install   # reinstall or update the launcher and menu entry
+nightcap-vpn install   # reinstall or update the launcher and menu entries
+nightcap-mode gui      # open the default mode picker
+nightcap-mode status   # show which Nightcap entry is the default
+nightcap-mode no-vpn   # make Nightcap (No VPN) the default
+nightcap-mode vpn      # make Nightcap (VPN) the default
 ```
 
 If `~/.local/bin` is not in your `PATH`, run `~/.local/bin/nightcap-vpn`.

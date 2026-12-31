@@ -45,7 +45,7 @@ usage() {
 Usage: $(basename "$0") [run|install|start|stop|restart|status]
 
   run      Start the VPN if needed, launch Nightcap, stop it on exit
-  install  Install this launcher and point Nightcap's menu entry at it
+  install  Install this launcher, both Nightcap entries, and the mode picker
   start    Start the VPN only
   stop     Stop the VPN
   restart  Stop, then start the VPN
@@ -585,7 +585,8 @@ install_self() {
     local bin_path="${bin_dir}/nightcap-vpn"
     local desktop_dir="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
     local desktop="${desktop_dir}/io.github.CoderDayton.nightcap.desktop"
-    local cmd cc_cmd shim_src_in tmp_lib
+    local mode_path="${bin_dir}/nightcap-mode"
+    local cmd cc_cmd shim_src_in tmp_lib mode_src
 
     if [ $# -gt 0 ]; then
         WG_CONF="$1"
@@ -627,6 +628,21 @@ install_self() {
         install -m 644 "$shim_src_in" "$SHIM_SRC"
     fi
 
+    mode_src="${NIGHTCAP_MODE_SRC:-}"
+    if [ -z "$mode_src" ] || [ ! -r "$mode_src" ]; then
+        if [ -r "$(dirname "$SCRIPT_PATH")/nightcap-mode" ]; then
+            mode_src="$(dirname "$SCRIPT_PATH")/nightcap-mode"
+        elif [ -r "$mode_path" ]; then
+            mode_src="$mode_path"
+        fi
+    fi
+    if [ -n "$mode_src" ] && [ "$(readlink -f -- "$mode_src")" != "$(readlink -f -- "$mode_path" 2>/dev/null || true)" ]; then
+        install -m 755 "$mode_src" "$mode_path"
+    fi
+    if [ -x "$mode_path" ]; then
+        chmod 755 "$mode_path"
+    fi
+
     tmp_lib="${SHIM_LIB}.tmp.$$"
     if ! "$cc_cmd" -O2 -shared -fPIC -o "$tmp_lib" "$SHIM_SRC" -ldl; then
         rm -f -- "$tmp_lib"
@@ -637,7 +653,11 @@ install_self() {
 
     printf 'WG_CONF=%q\nNIGHTCAP_APP=%q\nSHIM_LIB=%q\n' "$WG_CONF" "$NIGHTCAP_APP" "$SHIM_LIB" > "$CONFIG_FILE"
     chmod 600 "$CONFIG_FILE"
-    write_desktop_entry "$desktop" "$bin_path" "$NIGHTCAP_APP"
+    if [ -x "$mode_path" ]; then
+        "$mode_path" install
+    else
+        write_desktop_entry "$desktop" "$bin_path" "$NIGHTCAP_APP"
+    fi
     cleanup_legacy_desktop_entries "$desktop_dir" "$desktop"
     if command -v xdg-mime >/dev/null 2>&1; then
         # Only claim Roblox links when no handler is set yet. Overriding an

@@ -1,0 +1,236 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+APP_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
+CANONICAL="${APP_DIR}/io.github.CoderDayton.nightcap.desktop"
+OTHER="${APP_DIR}/io.github.CoderDayton.nightcap.other.desktop"
+WRAPPER="${NIGHTCAP_VPN_BIN:-${NIGHTCAP_VPN_BIN_DIR:-$HOME/.local/bin}/nightcap-vpn}"
+CONFIG_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/nightcap-vpn/config"
+GUI_ENTRY="${APP_DIR}/nightcap-mode.desktop"
+ICON="$HOME/.local/share/mocktail/appimage-icon.svg"
+NIGHTCAP_APP="${NIGHTCAP_APP:-}"
+SCRIPT_PATH="$(readlink -f -- "${BASH_SOURCE[0]}")"
+
+if [ -r "$CONFIG_FILE" ]; then
+    # shellcheck disable=SC1090
+    . "$CONFIG_FILE"
+fi
+if [ -z "$NIGHTCAP_APP" ]; then
+    NIGHTCAP_APP="$HOME/AppImages/nightcap.appImage"
+fi
+if [ ! -r "$ICON" ]; then
+    ICON="io.github.CoderDayton.nightcap"
+fi
+
+usage() {
+    cat <<'EOF'
+Usage: nightcap-mode [gui|status|no-vpn|vpn|install]
+
+  gui      Open the mode picker (default)
+  status   Show which Nightcap LinusWare and Roblox links use
+  no-vpn   Make Nightcap (No VPN) the default
+  vpn      Make Nightcap (VPN) the default
+  install  Install the mode picker entry and refresh both Nightcap entries
+
+The chosen mode controls the main io.github.CoderDayton.nightcap.desktop
+entry, which is the entry LinusWare and Roblox link handlers use.
+EOF
+}
+
+current_mode() {
+    if [ -r "$CANONICAL" ] && grep -qE '^Exec=.*nightcap-vpn' "$CANONICAL"; then
+        printf 'vpn\n'
+    else
+        printf 'no-vpn\n'
+    fi
+}
+
+mode_label() {
+    case "$1" in
+        vpn) printf 'VPN\n' ;;
+        *) printf 'No VPN\n' ;;
+    esac
+}
+
+write_entry() {
+    local dest="$1"
+    local mode="$2"
+    local is_default="$3"
+    local name comment tryexec exec_cmd settings_cmd location_cmd extra mime tmp
+
+    if [ "$mode" = "vpn" ]; then
+        name="Nightcap (VPN)"
+        comment="Play Roblox on Linux through Proton VPN"
+        tryexec="$WRAPPER"
+        exec_cmd="\"$WRAPPER\" %u"
+        settings_cmd="\"$WRAPPER\" --settings"
+        location_cmd="\"$WRAPPER\" --show-location"
+        extra="X-Nightcap-AppImage=true
+X-Nightcap-VPN-App=$NIGHTCAP_APP"
+    else
+        name="Nightcap (No VPN)"
+        comment="Play Roblox on Linux without Proton VPN"
+        tryexec="$NIGHTCAP_APP"
+        exec_cmd="\"$NIGHTCAP_APP\" --play %u"
+        settings_cmd="\"$NIGHTCAP_APP\" --settings"
+        location_cmd="\"$NIGHTCAP_APP\" --show-location"
+        extra="X-Nightcap-AppImage=true"
+    fi
+
+    if [ "$is_default" = "1" ]; then
+        mime="MimeType=x-scheme-handler/roblox;x-scheme-handler/roblox-player;"
+    else
+        mime=""
+    fi
+
+    mkdir -p "$APP_DIR"
+    tmp="$(mktemp "$APP_DIR/.nightcap-mode.XXXXXX")"
+    cat > "$tmp" <<EOF
+[Desktop Entry]
+Type=Application
+Name=$name
+GenericName=Roblox Player
+Comment=$comment
+TryExec=$tryexec
+Exec=$exec_cmd
+Icon=$ICON
+StartupWMClass=io.github.CoderDayton.nightcap
+Categories=Game;
+Terminal=false
+$mime
+$extra
+Actions=settings;show-location;
+
+[Desktop Action settings]
+Name=Settings
+Exec=$settings_cmd
+
+[Desktop Action show-location]
+Name=Show Server Location
+Exec=$location_cmd
+EOF
+    chmod 644 "$tmp"
+    mv -f -- "$tmp" "$dest"
+}
+
+refresh_links() {
+    if command -v xdg-mime >/dev/null 2>&1; then
+        local scheme current base
+        base="$(basename "$CANONICAL")"
+        for scheme in x-scheme-handler/roblox x-scheme-handler/roblox-player; do
+            current="$(xdg-mime query default "$scheme" 2>/dev/null || true)"
+            if [ -z "$current" ] || [ "$current" = "$base" ]; then
+                xdg-mime default "$base" "$scheme" >/dev/null 2>&1 || true
+            fi
+        done
+    fi
+    if command -v update-desktop-database >/dev/null 2>&1; then
+        update-desktop-database "$APP_DIR" >/dev/null 2>&1 || true
+    fi
+}
+
+set_mode() {
+    local mode="$1"
+    local other_mode
+
+    case "$mode" in
+        vpn) other_mode="no-vpn" ;;
+        no-vpn|novpn) mode="no-vpn"; other_mode="vpn" ;;
+        *) usage >&2; exit 2 ;;
+    esac
+
+    rm -f -- "${APP_DIR}/io.github.CoderDayton.nightcap.novpn.desktop" \
+        "${APP_DIR}/io.github.CoderDayton.nightcap.vpn.desktop"
+    write_entry "$CANONICAL" "$mode" 1
+    write_entry "$OTHER" "$other_mode" 0
+    refresh_links
+    printf 'Nightcap default set to: %s\n' "$(mode_label "$mode")"
+}
+
+write_gui_entry() {
+    local tmp
+    mkdir -p "$APP_DIR"
+    tmp="$(mktemp "$APP_DIR/.nightcap-mode-gui.XXXXXX")"
+    cat > "$tmp" <<EOF
+[Desktop Entry]
+Type=Application
+Name=Nightcap Default Mode
+Comment=Choose whether LinusWare and Nightcap use Proton VPN
+TryExec=$SCRIPT_PATH
+Exec="$SCRIPT_PATH" gui
+Icon=$ICON
+Categories=Game;
+Terminal=false
+StartupNotify=false
+EOF
+    chmod 644 "$tmp"
+    mv -f -- "$tmp" "$GUI_ENTRY"
+}
+
+install_mode() {
+    write_gui_entry
+    set_mode "$(current_mode)"
+}
+
+show_status() {
+    local mode
+    mode="$(current_mode)"
+    printf 'Default mode: %s\n' "$(mode_label "$mode")"
+    printf 'Default desktop entry: %s\n' "$CANONICAL"
+    printf 'Alternate desktop entry: %s\n' "$OTHER"
+    if [ -r "$CANONICAL" ]; then
+        grep -E '^(Name|Exec|TryExec)=' "$CANONICAL" || true
+    fi
+}
+
+pick_gui() {
+    local mode choice
+    mode="$(current_mode)"
+
+    if ! command -v zenity >/dev/null 2>&1; then
+        printf 'zenity is required for the mode picker.\n' >&2
+        exit 1
+    fi
+
+    local novpn_state vpn_state
+    if [ "$mode" = "vpn" ]; then
+        novpn_state="FALSE"
+        vpn_state="TRUE"
+    else
+        novpn_state="TRUE"
+        vpn_state="FALSE"
+    fi
+
+    choice="$(zenity --list \
+        --title="Nightcap Default Mode" \
+        --text="Choose which Nightcap LinusWare and Roblox links use:" \
+        --radiolist \
+        --column=" " --column="Mode" --column="Description" \
+        "$novpn_state" "No VPN" "Launch Nightcap directly, without Proton VPN" \
+        "$vpn_state" "VPN" "Launch Nightcap through Proton VPN" \
+        --print-column=2 \
+        --width=600 --height=240 2>/dev/null)" || exit 0
+
+    case "$choice" in
+        "No VPN"|no-vpn|novpn) set_mode no-vpn ;;
+        "VPN"|vpn) set_mode vpn ;;
+        *) exit 0 ;;
+    esac
+
+    mode="$(current_mode)"
+    if command -v notify-send >/dev/null 2>&1; then
+        notify-send -i "$ICON" "Nightcap default mode" \
+            "Now using $(mode_label "$mode"). Restart LinusWare and Nightcap to apply." \
+            >/dev/null 2>&1 || true
+    fi
+}
+
+case "${1:-gui}" in
+    gui|pick) pick_gui ;;
+    status|show) show_status ;;
+    no-vpn|novpn) set_mode no-vpn ;;
+    vpn) set_mode vpn ;;
+    install|apply) install_mode ;;
+    help|-h|--help) usage ;;
+    *) usage >&2; exit 2 ;;
+esac
